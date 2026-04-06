@@ -1,132 +1,128 @@
-import { GoogleGenAI } from "@google/genai";
+const GRADIO_SPACE = '/idm-vton';
+const HF_API_KEY = process.env.HF_API_KEY;
 
-const getAIClient = () => {
-  if (!process.env.GEMINI_API_KEY) {
-    throw new Error(
-      "API Key is missing. Add GEMINI_API_KEY=your_key_here to .env.local and restart the dev server."
-    );
-  }
-  return new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+const getHeaders = () => ({
+  'Authorization': `Bearer ${HF_API_KEY}`,
+});
+
+// Upload a base64 image to the Gradio space and get back a file path
+const uploadToGradio = async (base64DataUri: string, filename: string): Promise<string> => {
+  const res = await fetch(base64DataUri);
+  const blob = await res.blob();
+
+  const form = new FormData();
+  form.append('files', blob, filename);
+
+  const uploadRes = await fetch(`${GRADIO_SPACE}/upload`, {
+    method: 'POST',
+    headers: getHeaders(),
+    body: form,
+  });
+
+  if (!uploadRes.ok) throw new Error(`Failed to upload image: ${uploadRes.statusText}`);
+  const paths: string[] = await uploadRes.json();
+  return paths[0];
 };
 
-/**
- * FIX #3 & #4: Fetch a remote image URL and return base64 + mimeType.
- * Uses arrayBuffer + btoa (browser-safe, no FileReader, no CORS issues with blob).
- * Also dynamically detects the real mimeType instead of hardcoding 'image/jpeg'.
- */
-async function imageUrlToBase64(
-  url: string
-): Promise<{ data: string; mimeType: string }> {
-  const response = await fetch(url);
-  if (!response.ok) {
-    throw new Error(`Failed to fetch garment image: ${response.statusText}`);
-  }
-  const blob = await response.blob();
-  // Detect real mime type from the response, fall back to jpeg
-  const mimeType =
-    blob.type && blob.type !== "application/octet-stream"
-      ? blob.type
-      : "image/jpeg";
-  const arrayBuffer = await blob.arrayBuffer();
-  // Convert to base64 in chunks to avoid call-stack overflow on large images
-  const uint8Array = new Uint8Array(arrayBuffer);
-  let binary = "";
-  const chunkSize = 8192;
-  for (let i = 0; i < uint8Array.length; i += chunkSize) {
-    binary += String.fromCharCode(...uint8Array.subarray(i, i + chunkSize));
-  }
-  const data = btoa(binary);
-  return { data, mimeType };
-}
+// Fetch a remote URL and convert to base64 data URI
+const urlToBase64 = async (url: string): Promise<string> => {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`Failed to fetch garment image: ${res.statusText}`);
+  const blob = await res.blob();
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => resolve(reader.result as string);
+    reader.onerror = reject;
+    reader.readAsDataURL(blob);
+  });
+};
 
 export const applyVirtualTryOn = async (
   silhouetteBase64: string,
   garmentDescription: string,
   garmentImageUrl: string
 ): Promise<string> => {
-  try {
-    const ai = getAIClient();
 
-    // Clean the silhouette base64 — strip the data URI prefix if present
-    const cleanSilhouetteBase64 = silhouetteBase64.includes("base64,")
-      ? silhouetteBase64.split("base64,")[1]
-      : silhouetteBase64;
+  // Convert garment URL to base64 first
+  const garmentBase64 = await urlToBase64(garmentImageUrl);
 
-    // FIX #3 & #4: Use arrayBuffer-based fetch with dynamic mimeType
-    const garment = await imageUrlToBase64(garmentImageUrl);
+  // Upload both images to the Gradio space
+  const [personPath, garmentPath] = await Promise.all([
+    uploadToGradio(silhouetteBase64, 'person.png'),
+    uploadToGradio(garmentBase64, 'garment.png'),
+  ]);
 
-    // FIX #1: Correct model name (GA since Oct 2025)
-    // FIX #2: Added responseModalities: ['IMAGE'] so the model actually returns an image
-    const response = await ai.models.generateContent({
-      model: "gemini-2.5 ",
-      contents: {
-        parts: [
-          {
-            // PART 1: The target person (Silhouette / uploaded photo)
-            inlineData: {
-              data: cleanSilhouetteBase64,
-              mimeType: "image/png",
-            },
-          },
-          {
-            // PART 2: The exact garment from the Selection Bag
-            inlineData: {
-              data: garment.data,
-              mimeType: garment.mimeType, // FIX #4: dynamic, not hardcoded
-            },
-          },
-          {
-            // PART 3: Precision instructions
-            text: `You are an expert AI Tailor. Perform a 100% IDENTICAL VIRTUAL TRY-ON.
+  // Call the /tryon endpoint with real person + garment
+  const predictRes = await fetch(`${GRADIO_SPACE}/call/tryon`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...getHeaders() },
+    body: JSON.stringify({
+      data: [
+        // Person image (ImageEditor format)
+        {
+          background: { path: personPath, meta: { _type: 'gradio.FileData' } },
+          layers: [],
+          composite: null,
+        },
+        // Garment image
+        { path: garmentPath, meta: { _type: 'gradio.FileData' } },
+        // Garment description
+        garmentDescription,
+        // is_checked (auto-masking)
+        true,
+        // is_checked_crop
+        false,
+        // denoise_steps
+        30,
+        // seed
+        42,
+      ],
+    }),
+  });
 
-REFERENCE: The second image is the garment the user selected.
-TARGET: The first image is the person who will wear it.
+  if (!predictRes.ok) throw new Error(`IDM-VTON prediction failed: ${predictRes.statusText}`);
 
-STRICT FIDELITY RULES:
-1. PRINT & GRAPHIC ACCURACY: Reproduce the exact graphic, text, logo, and print from the garment reference image with sharp, correct positioning.
-2. COLOR MATCHING: Match the garment color exactly. Do not alter shades.
-3. PIXEL-PERFECT FIT: Drape the garment over the person following their pose and body contours while preserving print integrity.
-4. ANATOMICAL PRESERVATION: Keep the person's face, hands, hair, and original background exactly as they are.
-5. ZERO HALLUCINATION: Do not add or remove any elements. Reproduce only what is in the reference garment.
+  const { event_id } = await predictRes.json();
+  if (!event_id) throw new Error('No event_id returned from IDM-VTON.');
 
-The result should look like a professional product photograph of this person wearing this exact garment.`,
-          },
-        ],
-      },
-      // FIX #2: CRITICAL — without this the model returns text only, not an image
-      config: {
-        responseModalities: ["IMAGE"],
-      },
-    } as any);
+  // Poll for the result
+  const resultRes = await fetch(`${GRADIO_SPACE}/call/tryon/${event_id}`, {
+    headers: getHeaders(),
+  });
+  if (!resultRes.ok) throw new Error(`Failed to get IDM-VTON result: ${resultRes.statusText}`);
 
-    // Extract the image from the response parts
-    for (const part of response.candidates?.[0]?.content?.parts || []) {
-      if ((part as any).inlineData) {
-        const inlineData = (part as any).inlineData;
-        const outputMime = inlineData.mimeType || "image/png";
-        return `data:${outputMime};base64,${inlineData.data}`;
+  // Parse SSE stream to get the output
+  const text = await resultRes.text();
+  const lines = text.split('\n');
+
+  // Check for error event
+  const errorIdx = lines.findIndex(l => l.trim() === 'event: error');
+  if (errorIdx !== -1) {
+    const errData = lines[errorIdx + 1]?.replace('data:', '').trim();
+    throw new Error(`IDM-VTON error: ${errData || 'Unknown error. Try a clearer full-body photo.'}`);
+  }
+
+  let outputData: any = null;
+  for (const line of lines) {
+    if (line.startsWith('data:')) {
+      try {
+        const parsed = JSON.parse(line.slice(5).trim());
+        if (Array.isArray(parsed) && parsed.length > 0 && parsed[0]?.path) {
+          outputData = parsed;
+          break;
+        }
+      } catch {
+        // skip non-JSON lines
       }
     }
-
-    throw new Error(
-      "The Gemini model did not return an image. Check that your API key has image generation access and billing is enabled."
-    );
-  } catch (error: any) {
-    console.error("Virtual Try-On Error:", error);
-    // Re-throw with a user-friendly message
-    if (error?.message?.includes("API_KEY_INVALID")) {
-      throw new Error("Invalid API key. Check your .env.local file.");
-    }
-    if (error?.message?.includes("PERMISSION_DENIED")) {
-      throw new Error(
-        "Permission denied. Ensure your API key has Gemini API access and billing is enabled."
-      );
-    }
-    if (error?.message?.includes("quota")) {
-      throw new Error(
-        "API quota exceeded. Check your Google AI Studio usage limits."
-      );
-    }
-    throw error;
   }
+
+  if (!outputData) throw new Error('IDM-VTON did not return an output image. Try a clearer full-body photo.');
+
+  const outputFile = outputData[0];
+  const imageUrl = outputFile.url
+    ? outputFile.url
+    : `https://yisol-idm-vton.hf.space/file=${outputFile.path}`;
+
+  return urlToBase64(imageUrl);
 };
